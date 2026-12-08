@@ -1672,8 +1672,63 @@ const defaultDailyStatus = k => (k === 'exception' ? '정상예외' : k === 'unv
 const custCount = recs => new Set(recs.map(r => String(r.cc ?? '').trim()).filter(Boolean)).size;
 const RULE_LABEL = { UNIT: '출고단위', PRICE0: '단가 미입력', TAX: '과세구분', CPRICE: '고객단가', OTHER: '기타' };
 
+/* ---------- 고객별 판매단가표 저장본 (일일 출고검증 · 마감 전 정합성 검증 공용, kv 'custPrice') ---------- */
+const CP_KV = 'custPrice';
+const cpPick = e => ({ r: e.r, cc: e.cc, item: e.item, ptype: e.ptype, price: e.price, priceInc: e.priceInc, start: e.start, end: e.end, unit: e.unit, cur: e.cur, vatIncl: e.vatIncl });
+/** 저장된 단가표를 읽어 오고, 새로 올린 단가표가 있으면 그것을 우선 사용 */
+function useCustPrice(price) {
+  const [saved, setSaved] = useState(undefined);
+  const [replace, setReplace] = useState(false);
+  useEffect(() => { idb.get('kv', CP_KV).then(v => setSaved(v || null)).catch(() => setSaved(null)); }, []);
+  const pricePreview = useMemo(() => ingestRecords(price, E.CPRICE_FIELDS, { dateKey: 'start' }), [price]);
+  const records = pricePreview ? pricePreview.records : saved ? saved.records : null;
+  const fileName = pricePreview ? price.file.name : saved ? saved.fileName : '';
+  return { saved, setSaved, replace, setReplace, pricePreview, records, fileName, isNew: !!pricePreview };
+}
+/** 새로 올린 단가표를 저장(검증 실행 시) — 실패해도 이번 검증에는 사용 */
+async function saveCustPrice(cp, price, { user, audit, toast }) {
+  if (!cp.pricePreview) return;
+  const recs = cp.pricePreview.records.filter(e => e.cc && e.item).map(cpPick);
+  const rec = { fileName: price.file.name, sheetName: price.sheetName, savedAt: nowISO(), savedBy: user.name, dual: recs.some(e => e.priceInc != null), records: recs };
+  try {
+    await idb.put('kv', rec, CP_KV); cp.setSaved(rec); cp.setReplace(false);
+    if (audit) await audit('고객 판매단가표 저장', `${rec.fileName} · 고객 ${custCount(recs)}곳 · ${recs.length}행`);
+    toast('고객별 판매단가표를 저장했습니다. 다음부터는 출고현황만 올리면 됩니다 (일일·마감 전 검증 공용).', 'success');
+  } catch (e) { toast('단가표 저장 실패(이번 검증에는 사용): ' + e.message, 'error'); }
+}
+/** 단가표 영역: 저장본이 있으면 요약 카드, 교체 중이거나 저장본이 없으면 업로드 */
+function CustPriceBox({ cp, price, setPrice, description }) {
+  const { saved, replace, setReplace, pricePreview } = cp;
+  if (saved === undefined) return <Card className="flex items-center justify-center p-10"><Spinner /></Card>;
+  if (saved && !replace && !price) {
+    const starts = saved.records.map(e => e.start).filter(s => s && s !== 'ERR').sort();
+    return (
+      <Card>
+        <CardHeader className="pb-3"><div className="flex items-center justify-between gap-2"><CardTitle className="flex items-center gap-2"><Icon name="sheet" className="h-4 w-4 text-primary" />고객별 판매단가표</CardTitle><Button variant="outline" size="xs" icon="upload" onClick={() => setReplace(true)}>새 단가표로 교체</Button></div>
+          <CardDescription>저장된 단가표를 사용합니다 (일일 출고검증 · 마감 전 정합성 검증 공용). 단가가 바뀌었다면 '새 단가표로 교체'로 다시 올리세요. 검증을 실행하면 새 단가표가 저장됩니다.</CardDescription></CardHeader>
+        <CardContent>
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-md bg-muted/50 p-3 text-[13px]">
+            <div><div className="text-[11px] text-muted-foreground">저장된 단가표</div><div className="font-medium break-all">{saved.fileName}</div></div>
+            <div><div className="text-[11px] text-muted-foreground">고객 · 행</div><div className="font-medium num">{fmtN(custCount(saved.records), 0)}곳 · {fmtN(saved.records.length, 0)}행</div></div>
+            {starts.length > 0 && <div><div className="text-[11px] text-muted-foreground">적용 시작일</div><div className="font-medium num">{starts[0]} ~ {starts[starts.length - 1]}</div></div>}
+            <div><div className="text-[11px] text-muted-foreground">비교 단가 열</div><div className="font-medium">{saved.dual ? '부가세미포함 · 부가세포함' : <span className="text-amber-700">단가 열 하나</span>}</div></div>
+            <div><div className="text-[11px] text-muted-foreground">저장</div><div className="font-medium">{fmtDT(saved.savedAt)} · {saved.savedBy}</div></div>
+          </div>
+        </CardContent>
+      </Card>
+    );
+  }
+  return (
+    <div className="space-y-2">
+      <FileIngest title="고객별 판매단가표" optional={!saved} description={description} fields={E.CPRICE_FIELDS} value={price} onChange={setPrice} />
+      {pricePreview && <div className="rounded-md border bg-card px-3 py-2 text-xs text-muted-foreground">인식: 고객 <b className="text-foreground num">{fmtN(custCount(pricePreview.records), 0)}</b>곳 · <b className="text-foreground num">{fmtN(pricePreview.records.length, 0)}</b>행 — 검증을 실행하면 저장되어 다음부터 다시 올리지 않아도 됩니다.</div>}
+      {saved && <Button variant="ghost" size="xs" icon="x" onClick={() => { setReplace(false); setPrice(null); }}>교체 취소 — 저장된 단가표 사용 ({saved.fileName})</Button>}
+    </div>
+  );
+}
+
 function DailyPage({ state, setState }) {
-  const { settings, masters, nav } = useApp();
+  const { settings, masters, nav, user, audit } = useApp();
   const toast = useToast();
   const [busy, setBusy] = useState(false);
   const [tab, setTab] = useState('all');
@@ -1685,7 +1740,8 @@ function DailyPage({ state, setState }) {
   const { ship, price, result, reviews } = state;
   const shipMiss = missingRequired(ship, E.SHIP_FIELDS);
   const preview = useMemo(() => ingestRecords(ship, E.SHIP_FIELDS, { summaryCheck: E.shipSummaryCheck }), [ship]);
-  const pricePreview = useMemo(() => ingestRecords(price, E.CPRICE_FIELDS, { dateKey: 'start' }), [price]);
+  const cp = useCustPrice(price);
+  const { pricePreview } = cp;
 
   useEffect(() => {
     if (!result && !ship) return;
@@ -1696,12 +1752,14 @@ function DailyPage({ state, setState }) {
 
   const run = () => {
     setBusy(true);
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const records = preview.records;
-        const pIdx = pricePreview ? E.buildPriceIndex(pricePreview.records) : null;
+        const pRecs = cp.records, pName = cp.fileName;
+        const pIdx = pRecs ? E.buildPriceIndex(pRecs) : null;
         const res = E.runDaily(records, { settings, unitMaster: masters.unitMaster, taxMap: masters.taxMap, inhouseNames: masters.inhouseNames, exceptCustomers: masters.exceptCustomers, priceIndex: pIdx });
-        setState(s => ({ ...s, result: { ...res, cpNoBase: res.stats.cpNoBase || 0, records, headers: ship.headers, stats: preview.stats, priceInfo: pIdx ? { keys: pIdx.keys, overlaps: pIdx.overlaps, rows: pricePreview.records.length, custs: custCount(pricePreview.records), dual: pIdx.dual, inc: res.stats.cpInc, exc: res.stats.cpExc, incCustRows: res.stats.vatInclCustRows } : null, ranAt: nowISO(), fileName: ship.file.name, sheetName: ship.sheetName }, reviews: {} }));
+        if (cp.isNew) await saveCustPrice(cp, price, { user, audit, toast });
+        setState(s => ({ ...s, price: null, result: { ...res, cpNoBase: res.stats.cpNoBase || 0, records, headers: ship.headers, stats: preview.stats, priceInfo: pIdx ? { fileName: pName, keys: pIdx.keys, overlaps: pIdx.overlaps, rows: pRecs.length, custs: custCount(pRecs), dual: pIdx.dual, inc: res.stats.cpInc, exc: res.stats.cpExc, incCustRows: res.stats.vatInclCustRows } : null, ranAt: nowISO(), fileName: ship.file.name, sheetName: ship.sheetName }, reviews: {} }));
         setTab('all');
       } catch (e) { toast('검증 실패: ' + e.message, 'error'); }
       setBusy(false);
@@ -1744,7 +1802,7 @@ function DailyPage({ state, setState }) {
     const sum = [
       ['일일 출고 오류 검증 요약'], ['※ 이 파일은 다운로드본입니다. 원본과 검증결과는 시스템에 저장되지 않습니다.'], [],
       ['출고현황 파일', result.fileName], ['시트', result.sheetName], ['검증 시각', fmtDT(result.ranAt)], ['출고일 범위', `${result.stats.dateMin || '-'} ~ ${result.stats.dateMax || '-'}`],
-      ['고객단가표', result.priceInfo ? `${price.file.name} (고객 ${result.priceInfo.custs ?? '-'}곳 · ${result.priceInfo.rows}행, 키 ${result.priceInfo.keys}개)` : '미업로드 — 고객단가 검사 생략'],
+      ['고객단가표', result.priceInfo ? `${result.priceInfo.fileName} (고객 ${result.priceInfo.custs ?? '-'}곳 · ${result.priceInfo.rows}행, 키 ${result.priceInfo.keys}개)` : '미업로드 — 고객단가 검사 생략'],
       ...(result.priceInfo && result.priceInfo.dual ? [['고객단가 비교 기준', `${(settings.vatInclCustKw || []).filter(Boolean).join(', ')} ${result.priceInfo.inc}행 → 부가세포함단가 / 그 외 ${result.priceInfo.exc}행 → 부가세미포함단가`]] : []), [],
       ['전체 데이터 행(K01)', result.records.length], ['오류 의심 고유행(K02)', errCount], ['정상예외 행', summary.excRows], ['검증 불가 행(K03)', summary.unvRows], ['영향금액(계산 가능 항목만)', Math.round(summary.impact)], [],
       ['규칙', '세부 코드', '내용', '판정', '건수'], ...summary.byRule.map(b => [RULE_LABEL[b.rule], b.code, b.label, KIND_META[b.kind].label, b.n]),
@@ -1771,10 +1829,10 @@ function DailyPage({ state, setState }) {
       </div>
       {!result && (
         <>
-          <Alert variant="warning" title="일시 검증용 — 저장되지 않음">업로드한 출고현황과 검증 결과는 이 브라우저 탭의 메모리에서만 처리됩니다. 새로고침하거나 탭을 닫으면 사라지며 다시 업로드해야 합니다. 이전 검토 사유는 자동으로 재사용되지 않습니다.</Alert>
+          <Alert variant="warning" title="일시 검증용 — 저장되지 않음">업로드한 출고현황과 검증 결과는 이 브라우저 탭의 메모리에서만 처리됩니다. 새로고침하거나 탭을 닫으면 사라지며 다시 업로드해야 합니다. 이전 검토 사유는 자동으로 재사용되지 않습니다. 고객별 판매단가표만 저장돼 교체 전까지 계속 사용합니다.</Alert>
           <div className="grid gap-4 lg:grid-cols-2">
             <FileIngest title="출고현황 (당일/진행 중)" description="헤더명으로 컬럼을 찾습니다. 고객코드·품번·출고번호·LOT은 문자열로 보존합니다." fields={E.SHIP_FIELDS} value={ship} onChange={v => setState(s => ({ ...s, ship: v }))} />
-            <FileIngest title="고객별 판매단가표" optional description="고객코드·품번·단가유형·부가세미포함단가·부가세포함단가·시작일·종료일(선택: 관리단위). 직원구매(소매판매)는 부가세포함단가, 그 외 고객은 부가세미포함단가와 비교합니다. 없으면 고객단가 검사(R-D04)를 생략합니다." fields={E.CPRICE_FIELDS} value={price} onChange={v => setState(s => ({ ...s, price: v }))} />
+            <CustPriceBox cp={cp} price={price} setPrice={v => setState(s => ({ ...s, price: v }))} description="고객코드·품번·단가유형·부가세미포함단가·부가세포함단가·시작일·종료일(선택: 관리단위). 직원구매(소매판매)는 부가세포함단가, 그 외 고객은 부가세미포함단가와 비교합니다. 한 번 올리면 저장돼 마감 전 정합성 검증에서도 씁니다. 없으면 고객단가 검사(R-D04)를 생략합니다." />
           </div>
           {preview && (
             <Card>
@@ -1784,7 +1842,7 @@ function DailyPage({ state, setState }) {
                   <div><div className="text-[11px] text-muted-foreground">출고일 범위</div><div className="font-semibold">{preview.stats.dateMin || '-'} ~ {preview.stats.dateMax || '-'}</div></div>
                   <div><div className="text-[11px] text-muted-foreground">합계/소계 행 제외</div><div className="font-semibold num">{preview.stats.summary}</div></div>
                   <div><div className="text-[11px] text-muted-foreground">형식 오류 셀</div><div className="font-semibold num">{Object.values(preview.stats.typeErr).reduce((a, b) => a + b, 0)}</div></div>
-                  {pricePreview && <div><div className="text-[11px] text-muted-foreground">고객단가 기준</div><div className="font-semibold num">고객 {fmtN(custCount(pricePreview.records), 0)}곳 · {fmtN(pricePreview.records.length, 0)}행</div></div>}
+                  {cp.records && <div><div className="text-[11px] text-muted-foreground">고객단가 기준{cp.isNew ? ' (새 단가표)' : ' (저장본)'}</div><div className="font-semibold num">고객 {fmtN(custCount(cp.records), 0)}곳 · {fmtN(cp.records.length, 0)}행</div></div>}
                   {pricePreview && <div><div className="text-[11px] text-muted-foreground">비교 단가 열</div><div className="font-semibold">{price.mapping.priceInc != null ? <>그 외: {price.headers[price.mapping.price]} <span className="text-muted-foreground">·</span> 직원구매: {price.headers[price.mapping.priceInc]}</> : <span className="text-amber-700">{price.headers[price.mapping.price]} 하나만 인식 — 컬럼 매핑에서 '단가(부가세포함)' 지정</span>}</div></div>}
                 </div>
                 <Button size="lg" icon={busy ? null : 'play'} disabled={busy || !!shipMiss.length || (price && !pricePreview)} onClick={run}>{busy ? <><Spinner />검증 중…</> : '검증 실행'}</Button>
@@ -2301,7 +2359,7 @@ function precloseHistory(shipments, ym, n) {
   return { months, records: months.flatMap(m => shipments[m]) };
 }
 function PreclosePage({ state, setState }) {
-  const { settings, masters, shipments, dailyState } = useApp();
+  const { settings, masters, shipments, user, audit } = useApp();
   const [errKind, setErrKind] = useState('error');
   const [errSel, setErrSel] = useState(null);
   const toast = useToast();
@@ -2312,7 +2370,8 @@ function PreclosePage({ state, setState }) {
   const [sel, setSel] = useState(null);
   const { month, ship, result, reviews, price } = state;
   const preview = useMemo(() => ingestRecords(ship, E.SHIP_FIELDS, { summaryCheck: E.shipSummaryCheck }), [ship]);
-  const pricePreview = useMemo(() => ingestRecords(price, E.CPRICE_FIELDS, { dateKey: 'start' }), [price]);
+  const cp = useCustPrice(price);
+  const { pricePreview } = cp;
   useEffect(() => {
     if (!result && !ship) return;
     const h = e => { e.preventDefault(); e.returnValue = ''; };
@@ -2321,7 +2380,7 @@ function PreclosePage({ state, setState }) {
   }, [result, ship]);
   const run = () => {
     setBusy(true);
-    setTimeout(() => {
+    setTimeout(async () => {
       try {
         const records = preview.records;
         const ymCnt = {}; records.forEach(r => { if (r.date) { const y = ymOf(r.date); ymCnt[y] = (ymCnt[y] || 0) + 1; } });
@@ -2330,12 +2389,14 @@ function PreclosePage({ state, setState }) {
         const history = precloseHistory(shipments, m, settings.priceOutHistMonths ?? 3);
         const res = E.runPreclose(records, { settings, inhouseNames: masters.inhouseNames, exceptCustomers: masters.exceptCustomers, history });
         /* 6. 출고오류 확인 — 일일 출고검증 규칙(출고단위·단가 미입력·과세구분·고객단가)을 월 전체에 적용 */
-        const pIdx = pricePreview ? E.buildPriceIndex(pricePreview.records) : null;
+        const pRecs = cp.records, pName = cp.fileName;
+        const pIdx = pRecs ? E.buildPriceIndex(pRecs) : null;
         const dres = E.runDaily(records, { settings, unitMaster: masters.unitMaster, taxMap: masters.taxMap, inhouseNames: masters.inhouseNames, exceptCustomers: masters.exceptCustomers, priceIndex: pIdx });
-        res.errCheck = { issues: dres.issues.filter(i => i.kind === 'error' || i.kind === 'unverifiable').map(i => ({ ...i, id: 'D' + i.id, src: 'daily' })), price: pIdx ? { fileName: price.file.name, custs: custCount(pricePreview.records), rows: pricePreview.records.length, dual: pIdx.dual, noBase: dres.stats.cpNoBase || 0 } : null };
+        res.errCheck = { issues: dres.issues.filter(i => i.kind === 'error' || i.kind === 'unverifiable').map(i => ({ ...i, id: 'D' + i.id, src: 'daily' })), price: pIdx ? { fileName: pName, custs: custCount(pRecs), rows: pRecs.length, dual: pIdx.dual, noBase: dres.stats.cpNoBase || 0 } : null };
         const outOfMonth = m ? records.filter(r => r.date && ymOf(r.date) !== m).length : 0;
         const sheet = ship.sheets.find(s => s.name === ship.sheetName);
-        setState(s => ({ ...s, month: m, downloaded: false, result: { ...res, records, headers: ship.headers, stats: preview.stats, ncols: ship.ncols, rawRows: ship.dataRows, blankStr: sheet.blankStr || 0, outOfMonth, fileName: ship.file.name, ranAt: nowISO() }, reviews: {} }));
+        if (cp.isNew) await saveCustPrice(cp, price, { user, audit, toast });
+        setState(s => ({ ...s, month: m, price: null, downloaded: false, result: { ...res, records, headers: ship.headers, stats: preview.stats, ncols: ship.ncols, rawRows: ship.dataRows, blankStr: sheet.blankStr || 0, outOfMonth, fileName: ship.file.name, ranAt: nowISO() }, reviews: {} }));
         setTab('summary');
       } catch (e) { toast('검증 실패: ' + e.message, 'error'); }
       setBusy(false);
@@ -2434,10 +2495,7 @@ function PreclosePage({ state, setState }) {
           </div>
           <div className="grid gap-4 lg:grid-cols-2">
             <FileIngest title="해당 월 진행 중 출고현황" description="헤더명으로 컬럼을 매핑한 뒤 기본현황·무결성을 점검하고 5대 이상치와 출고오류(일일 검증 규칙)를 검사합니다." fields={E.SHIP_FIELDS} value={ship} onChange={v => setState(s => ({ ...s, ship: v }))} />
-            <div className="space-y-2">
-              <FileIngest title="고객별 판매단가표" optional description="'6. 출고오류 확인'의 고객단가 불일치 검사용. 없으면 출고단위 환산·단가 미입력·과세구분만 확인합니다." fields={E.CPRICE_FIELDS} value={price} onChange={v => setState(s => ({ ...s, price: v }))} />
-              {!price && dailyState.price && <Button variant="outline" size="sm" icon="refresh" onClick={() => setState(s => ({ ...s, price: dailyState.price }))}>일일 출고검증에 올린 단가표 사용 ({dailyState.price.file.name})</Button>}
-            </div>
+            <CustPriceBox cp={cp} price={price} setPrice={v => setState(s => ({ ...s, price: v }))} description="'6. 출고오류 확인'의 고객단가 불일치 검사용. 일일 출고검증에 저장된 단가표를 함께 씁니다. 없으면 출고단위 환산·단가 미입력·과세구분만 확인합니다." />
           </div>
           {preview && (
             <div className="flex justify-end"><button disabled={busy || (price && !pricePreview)} onClick={run} className="inline-flex h-10 items-center gap-2 rounded-lg px-6 text-sm font-semibold text-white shadow-sm disabled:opacity-60" style={{ background: BRAND }}>{busy ? <><Spinner />검증 중…</> : <><Icon name="play" />정합성 검증 실행</>}</button></div>
